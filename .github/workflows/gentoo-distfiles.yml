@@ -1,0 +1,125 @@
+name: Gentoo distfiles
+
+on:
+  push:
+    tags:
+    - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gentoo-distfiles-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Generate and publish Gentoo dependencies
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout release tag
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+
+    - name: Validate release tag
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+          echo "Invalid release tag: $TAG" >&2
+          exit 1
+        fi
+
+    - name: Set up Go
+      uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+      with:
+        go-version-file: go.mod
+
+    - name: Generate dependency archive
+      id: archive
+      shell: bash
+      run: |
+        tag="${GITHUB_REF_NAME}"
+        version="${tag#v}"
+        archive="${RUNNER_TEMP}/tenv-${version}-deps.tar.xz"
+
+        ./scripts/generate-gentoo-distfiles.sh "$archive"
+
+        echo "path=${archive}" >> "$GITHUB_OUTPUT"
+        echo "name=tenv-${version}-deps.tar.xz" >> "$GITHUB_OUTPUT"
+    - name: Verify dependency archive
+      env:
+        ARCHIVE: ${{ steps.archive.outputs.path }}
+      run: |
+        xz -t "$ARCHIVE"
+        tar -tJf "$ARCHIVE" > /dev/null
+        test -s "$ARCHIVE"
+
+    - name: Check publishing credentials
+      env:
+        DISTFILES_TOKEN: ${{ secrets.DISTFILES_TOKEN }}
+      run: |
+        if [[ -z "$DISTFILES_TOKEN" ]]; then
+          echo "DISTFILES_TOKEN secret is missing" >&2
+          exit 1
+        fi
+
+    - name: Create distfiles release if needed
+      env:
+        GH_TOKEN: ${{ secrets.DISTFILES_TOKEN }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        repo="Venkat1abhinav/tenv-distfiles"
+
+        if ! gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+          gh release create "$TAG" \
+            --repo "$repo" \
+            --title "$TAG" \
+            --notes "Go module dependencies for tenv ${TAG}."
+        fi
+
+    - name: Upload dependency archive
+      env:
+        GH_TOKEN: ${{ secrets.DISTFILES_TOKEN }}
+        TAG: ${{ github.ref_name }}
+        ARCHIVE: ${{ steps.archive.outputs.path }}
+        ASSET: ${{ steps.archive.outputs.name }}
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+
+        repo="Venkat1abhinav/tenv-distfiles"
+
+        assets="$(gh release view "$TAG" --repo "$repo" \
+          --json assets --jq '.assets[].name')"
+
+        if grep -Fxq "$ASSET" <<< "$assets"; then
+          echo "Asset already exists: $ASSET"
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          gh release download "$TAG" \
+            --repo "$repo" \
+            --pattern "$ASSET" \
+            --dir "$work"
+
+          downloaded="$work/$ASSET"
+
+          expected="$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)"
+          actual="$(sha256sum "$downloaded" | cut -d ' ' -f 1)"
+
+          if [[ "$expected" != "$actual" ]]; then
+            echo "Existing asset differs from generated archive." >&2
+            echo "Expected: $expected" >&2
+            echo "Actual:   $actual" >&2
+            exit 1
+          fi
+
+          echo "Existing archive matches. Skipping upload."
+          exit 0
+        fi
+
+        gh release upload "$TAG" "$ARCHIVE" --repo "$repo"
